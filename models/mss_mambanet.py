@@ -6,7 +6,7 @@ from typing import Optional, Sequence
 
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import timm
-from .MambaBlock import VSSBlock
+from .MambaBlock import MSSMambaBlock
 import numpy as np
 import math
 
@@ -562,8 +562,8 @@ class FourConnectionFusion(nn.Module):
         fused = level_0 + level_1 + level_2 + level_3
         return fused
 
-class _MASAG(nn.Module):
-    """MASAG"""
+class _DDCGFBlock(nn.Module):
+    """DDCGF"""
     def __init__(self, dim):
         super().__init__()
         self.multi = MultiscaleFusion(dim)
@@ -576,7 +576,7 @@ class _MASAG(nn.Module):
         )
 
     def forward(self, x, prev_decoder_output=None):
-        """MASAG"""
+        """DDCGF"""
         if prev_decoder_output is not None:
 
             if prev_decoder_output.shape[-2:] != x.shape[-2:]:
@@ -584,7 +584,7 @@ class _MASAG(nn.Module):
                                              size=x.shape[-2:],
                                              mode='bilinear', align_corners=False)
 
-            # MASAG： +
+            # DDCGF： +
             multi = self.multi(x, prev_decoder_output)
             multi = self.selection(multi)
             attention_weights = F.softmax(multi, dim=1)
@@ -619,7 +619,7 @@ class EfficientLocalizationAttention(nn.Module):
         return x * x_h * x_w
 
 class DDCGF(nn.Module):
-    """-MASAG（）"""
+    """-DDCGF（）"""
     def __init__(self, dim, freq_num=49, reduction=1, select_method='all'):
         super().__init__()
 
@@ -645,7 +645,7 @@ class DDCGF(nn.Module):
         # selection (2 + softmax)
         self.selection = nn.Conv2d(spatial_output_channels, 2, 1)
 
-        # MASAG (interaction，dim)
+        # DDCGF (interaction，dim)
         self.proj = nn.Conv2d(dim, dim, 1)
         self.bn = nn.BatchNorm2d(dim)
         self.bn_2 = nn.BatchNorm2d(dim)
@@ -654,7 +654,7 @@ class DDCGF(nn.Module):
                       kernel_size=1, stride=1))
 
     def forward(self, x, prev_decoder_output=None):
-        """-MASAG"""
+        """-DDCGF"""
         if prev_decoder_output is not None:
 
             if prev_decoder_output.shape[-2:] != x.shape[-2:]:
@@ -795,28 +795,24 @@ class Decoder(nn.Module):
         self.reduce_sal3 = GBC(encoder_channels[-2], decode_channels)
         self.reduce_sal4 = GBC(encoder_channels[-1], decode_channels)
 
-        # VSSBlock
-        self.GS_1 = VSSBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0,
-                             is_light_sr=False)
-        self.GS_2 = VSSBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0,
-                             is_light_sr=False)
-        self.GS_3 = VSSBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0,
-                             is_light_sr=False)
-        self.GS_4 = VSSBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0,
-                             is_light_sr=False)
+        # MSS-Mamba blocks (GS = Global State-space modeling)
+        self.GS_1 = MSSMambaBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0)
+        self.GS_2 = MSSMambaBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0)
+        self.GS_3 = MSSMambaBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0)
+        self.GS_4 = MSSMambaBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0)
 
         self.four_connect_0 = FourConnectionFusion(decode_channels, level=0)
         self.four_connect_1 = FourConnectionFusion(decode_channels, level=1)
         self.four_connect_2 = FourConnectionFusion(decode_channels, level=2)
         self.four_connect_3 = FourConnectionFusion(decode_channels, level=3)
 
-        # -MASAGMASAG（2）
-        self.MASAG_1 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
-        self.MASAG_2 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
-        self.MASAG_3 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
+        # -DDCGFDDCGF（2）
+        self.ddcgf_1 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
+        self.ddcgf_2 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
+        self.ddcgf_3 = DDCGF(decode_channels, freq_num=49, reduction=1, select_method='all')
 
-        # Poly_Kernel_Inception_Block (CAA)
-        self.PolyKernel_0 = Poly_Kernel_Inception_Block(decode_channels, decode_channels,
+        # PKI module with CAA
+        self.pki = PKI(decode_channels, decode_channels,
                                                        with_caa=True,
                                                        caa_kernel_size=11,
                                                        add_identity=True)
@@ -862,28 +858,28 @@ class Decoder(nn.Module):
         x_sal4 = self.reduce_sal4(res4)
 
         # Step 2:
-        # fc_0:  - Poly_Kernel_Inception_BlockMASAG
+        # fc_0: FourConnectionFusion -> PKI
         fc_0 = self.four_connect_0(x_sal4, x_sal3, x_sal2, x_sal1)
-        poly_0 = self.PolyKernel_0(fc_0)  # PolyKernel
-        x_out4 = self.GS_1(poly_0)
+        pki_out = self.pki(fc_0)
+        x_out4 = self.GS_1(pki_out)
 
-        # fc_1:  - MASAG
+        # fc_1: FourConnectionFusion -> DDCGF -> GS
         fc_1 = self.four_connect_1(x_sal4, x_sal3, x_sal2, x_sal1)
         sal4_3 = F.interpolate(x_out4, size=fc_1.size()[2:], mode='bilinear')
-        masag_1 = self.MASAG_1(fc_1, prev_decoder_output=sal4_3)
-        x_out3 = self.GS_2(masag_1)
+        ddcgf_1 = self.ddcgf_1(fc_1, prev_decoder_output=sal4_3)
+        x_out3 = self.GS_2(ddcgf_1)
 
-        # fc_2:  - MASAG
+        # fc_2: FourConnectionFusion -> DDCGF -> GS
         fc_2 = self.four_connect_2(x_sal4, x_sal3, x_sal2, x_sal1)
         sal3_2 = F.interpolate(x_out3, size=fc_2.size()[2:], mode='bilinear')
-        masag_2 = self.MASAG_2(fc_2, prev_decoder_output=sal3_2)
-        x_out2 = self.GS_3(masag_2)
+        ddcgf_2 = self.ddcgf_2(fc_2, prev_decoder_output=sal3_2)
+        x_out2 = self.GS_3(ddcgf_2)
 
-        # fc_3:  - MASAG
+        # fc_3: FourConnectionFusion -> DDCGF -> GS
         fc_3 = self.four_connect_3(x_sal4, x_sal3, x_sal2, x_sal1)
         sal2_1 = F.interpolate(x_out2, size=fc_3.size()[2:], mode='bilinear')
-        masag_3 = self.MASAG_3(fc_3, prev_decoder_output=sal2_1)
-        x_out1 = self.GS_4(masag_3)
+        ddcgf_3 = self.ddcgf_3(fc_3, prev_decoder_output=sal2_1)
+        x_out1 = self.GS_4(ddcgf_3)
 
         # Step 3:
         # 1/2

@@ -451,8 +451,13 @@ class Large_Selective_Kernel_Network(nn.Module):
 
         return output
 
-class VSSBlock(nn.Module):
-    """LSKVSSBlock（1：LSK）"""
+class MSSMambaBlock(nn.Module):
+    """MSS-Mamba Block with M3S2D dual-pathway (Section 2.2, Figure 2).
+    
+    Global path: SS2D -> ChannelAttention -> SpatialAttention
+    Local path: LSK (5x5 DWConv + 7x7 dilated DWConv -> spatial selection gate)
+    Fused by element-wise addition, gated, then linear projection + residual.
+    """
     def __init__(
             self,
             hidden_dim: int = 0,
@@ -461,67 +466,71 @@ class VSSBlock(nn.Module):
             attn_drop_rate: float = 0,
             d_state: int = 16,
             expand: float = 2.,
-            is_light_sr: bool = False,
             **kwargs,
     ):
         super().__init__()
-        # LSK（1）
-        self.lsk_local = Large_Selective_Kernel_Network(hidden_dim)
+        inner_dim = int(hidden_dim * expand)
+        
+        # Channel projection
+        self.in_proj = nn.Linear(hidden_dim, inner_dim)
+        self.in_proj_gate = nn.Linear(hidden_dim, inner_dim)
+        
+        # Spatial encoding (DWConv)
+        self.dwconv = nn.Conv2d(inner_dim, inner_dim, kernel_size=3, padding=1, groups=inner_dim)
+        
+        # M3S2D Global path: SS2D -> CA -> SA
+        self.norm_global = norm_layer(inner_dim)
+        self.ss2d = SS2D(d_model=inner_dim, d_state=d_state, expand=1, dropout=attn_drop_rate, **kwargs)
+        self.ca = ChannelAttention(inner_dim)
+        self.sa = SpatialAttention()
+        
+        # M3S2D Local path: LSK
+        self.lsk = Large_Selective_Kernel_Network(inner_dim)
+        
+        # Post-fusion norm and output
+        self.norm_out = norm_layer(inner_dim)
+        self.out_proj = nn.Linear(inner_dim, hidden_dim)
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+        
+    def forward(self, x):
+        # x: [B, H, W, C]
+        B, H, W, C = x.shape
+        shortcut = x
+        
+        # Gating branch
+        gate = self.in_proj_gate(x)  # [B,H,W,inner_dim]
+        gate = F.silu(gate)
+        
+        # Main branch: Linear -> SiLU -> DWConv
+        x_main = self.in_proj(x)  # [B,H,W,inner_dim]
+        x_main = F.silu(x_main)
+        x_main = x_main.permute(0, 3, 1, 2).contiguous()  # [B,C,H,W]
+        x_main = self.dwconv(x_main)  # [B,C,H,W]
+        
+        # Global path (SS2D -> CA -> SA): operates on [B,H,W,C]
+        x_global = x_main.permute(0, 2, 3, 1).contiguous()  # [B,H,W,C]
+        x_global = self.norm_global(x_global)
+        x_global = self.ss2d(x_global)  # [B,H,W,C]
+        x_global = x_global.permute(0, 3, 1, 2).contiguous()  # [B,C,H,W]
+        x_global = self.ca(x_global)  # channel attention
+        x_global = x_global * self.sa(x_global)  # spatial attention gating
+        
+        # Local path (LSK): operates on [B,C,H,W]
+        x_local = self.lsk(x_main)  # [B,C,H,W]
+        
+        # Fuse global + local (element-wise addition, Eq. 11)
+        x = x_global + x_local  # [B,C,H,W]
+        x = x.permute(0, 2, 3, 1).contiguous()  # [B,H,W,C]
+        
+        # Gate modulation (Eq. 1-3)
+        x = x * gate
+        x = self.norm_out(x)
+        x = x + self.drop_path(self.out_proj(x))
+        x = shortcut + x
+        
+        return x
 
-        self.proj = SeparableConvBN(hidden_dim, hidden_dim, kernel_size=7)
-        self.ln_1 = norm_layer(hidden_dim)
-        self.self_attention = SS2D(d_model=hidden_dim, d_state=d_state, expand=expand, dropout=attn_drop_rate, **kwargs)
-        self.drop_path = DropPath(drop_path)
-        self.skip_scale = nn.Parameter(torch.ones(hidden_dim))
-        self.conv_blk = CAB(hidden_dim, is_light_sr)
-        self.ln_2 = nn.LayerNorm(hidden_dim)
-        self.skip_scale2 = nn.Parameter(torch.ones(hidden_dim))
-
-    def forward(self, input):
-        # x [B,H,W,C]
-        # LSK
-        local = self.lsk_local(input)
-        input = input.permute(0, 3, 2, 1).contiguous()
-        # input = input.view(B, *x_size, C).contiguous()  # [B,H,W,C]
-        x = self.ln_1(input)
-        x = input * self.skip_scale + self.drop_path(self.self_attention(x))
-        x = x * self.skip_scale2 + self.conv_blk(self.ln_2(x).permute(0, 3, 1, 2).contiguous()).permute(0, 2, 3,
-                                                                                                        1).contiguous()
-        x = x.permute(0, 3, 2, 1).contiguous()
-        x = x + local
-        out = self.proj(x)
-        # print("x:",x.size())
-        # x = x.view(B, -1, C).contiguous()
-        return out
-
-if __name__ == '__main__':
-    import torch
-
-    # LSK
-    print("=== LSK ===")
-    lsk = Large_Selective_Kernel_Network(dim=64)
-    x = torch.randn(2, 32, 32, 64)  # [B, H, W, C]
-    lsk_output = lsk(x)
-    print(f"LSK: {x.shape}")
-    print(f"LSK: {lsk_output.shape}")
-
-    # LSKVSSBlock
-    print("\n=== LSKVSSBlock ===")
-    block = VSSBlock(hidden_dim=64, drop_path=0.1, attn_drop_rate=0.1, d_state=16, expand=2.0, is_light_sr=False)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    block = block.to(device)
-
-    # ，[B, H, W, C]
-    B, H, W, C = 4, 32, 32, 64
-    input_tensor = torch.rand(B, H, W, C).to(device)
-
-    output_tensor = block(input_tensor)
-
-    print(f"VSSBlock: {input_tensor.size()}")
-    print(f"VSSBlock: {output_tensor.size()}")
-
-    total_params = sum(p.numel() for p in block.parameters())
+    total_params = sum(p.numel() for p in MSSMambablock.parameters())
     print(f"VSSBlock: {total_params:,}")
 
     print("\n✅ LSKVSSBlock！")
